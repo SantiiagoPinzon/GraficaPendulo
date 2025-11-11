@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Control Péndulo Invertido – IoT</title>
+  <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+  <style>
+    :root{--bg:#0b0f16;--panel:#121826;--ink:#e6edf3;--muted:#9db0c9;--ok:#2ecc71;--bad:#e74c3c;--accent:#4aa8ff}
+    *{box-sizing:border-box}
+    body{margin:0;background:radial-gradient(1000px 600px at 30% -10%, #1d2b4a, #0b0f16);color:var(--ink);font-family:system-ui,Segoe UI,Roboto,Ubuntu,Arial,sans-serif}
+    header{position:sticky;top:0;z-index:10;background:rgba(11,15,22,.8);backdrop-filter:blur(6px);border-bottom:1px solid #1f2a44}
+    .wrap{max-width:1100px;margin:auto;padding:16px}
+    h1{margin:0;font-size:20px;letter-spacing:.3px}
+    .grid{display:grid;gap:16px;padding:16px}
+    @media (min-width:980px){.grid{grid-template-columns:360px 1fr}}
+    .card{background:var(--panel);border:1px solid #1f2a44;border-radius:16px;box-shadow:0 4px 20px rgba(0,0,0,.35)}
+    .card h2{font-size:16px;margin:0 0 8px;color:#cfe3ff}
+    .pad{padding:16px}
+    label{display:block;margin:10px 0 6px;color:var(--muted);font-size:13px}
+    input,select,button{width:100%;padding:10px 12px;border-radius:12px;border:1px solid #294162;background:#0e1524;color:var(--ink)}
+    button{cursor:pointer;background:linear-gradient(180deg,#2a86ff,#0066ff);border:none;font-weight:600}
+    button.secondary{background:#0e1524;border:1px solid #2a3c66}
+    .row{display:flex;gap:8px}
+    .pill{display:inline-flex;align-items:center;gap:8px;padding:6px 10px;border-radius:999px;background:#0e1524;border:1px solid #23385f;color:#cfe3ff;font-size:12px}
+    .pill span{font-weight:700}
+    .status-dot{width:8px;height:8px;border-radius:50%}
+    canvas{background:#070a11;border-radius:12px;border:1px solid #1f2a44}
+    footer{color:#617a9b;font-size:12px;text-align:center;padding:18px}
+    .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap row" style="justify-content:space-between;align-items:center;">
+      <h1>Control Péndulo Invertido – IoT</h1>
+      <div id="conn-pill" class="pill"><div id="conn-dot" class="status-dot" style="background:#aaa"></div><span id="conn-text">Desconectado</span></div>
+    </div>
+  </header>
+
+  <main class="wrap grid">
+    <section class="card pad">
+      <h2>Conexión MQTT</h2>
+      <label>Broker WebSocket (WSS)</label>
+      <input id="brokerUrl" class="mono" value="wss://broker.hivemq.com:8884/mqtt" />
+      <label>Client ID</label>
+      <input id="clientId" class="mono" />
+      <label>Topics (coinciden con el firmware)</label>
+      <input id="topicAngle"   class="mono" value="pendulo/esp32/imu" />
+      <input id="topicTele"    class="mono" value="pendulo/esp32/telemetry" />
+      <input id="topicCmd"     class="mono" value="pendulo/esp32/cmd" />
+      <div class="row" style="margin-top:10px">
+        <button id="btnConnect">Conectar</button>
+        <button id="btnDisconnect" class="secondary">Desconectar</button>
+      </div>
+
+      <hr style="border-color:#1f2a44;margin:16px 0">
+      <h2>Asignar cero / referencia</h2>
+      <label>Referencia (°)</label>
+      <div class="row">
+        <input id="refDeg" type="number" step="0.1" value="0" />
+        <button id="btnSendRef">Enviar REF</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button id="btnZeroNow" class="secondary">Cero = ángulo actual</button>
+        <button id="btnZeroValue" class="secondary">Cero = valor (°)</button>
+      </div>
+
+      <p style="margin-top:12px;color:#9db0c9;font-size:13px">Comandos publicados en <span class="mono" id="cmdTopicEcho">pendulo/esp32/cmd</span>:
+        <span class="mono">SETPOINT:&lt;deg&gt;</span>,
+        <span class="mono">ZERO_NOW</span>,
+        <span class="mono">ZERO:&lt;deg&gt;</span></p>
+    </section>
+
+    <section class="card pad">
+      <h2>Telemetría</h2>
+      <div class="row" style="gap:16px;flex-wrap:wrap">
+        <div class="pill">Ángulo: <span id="angleNow">--</span>°</div>
+        <div class="pill">Ref: <span id="refNow">--</span>°</div>
+        <div class="pill">Vel: <span id="velNow">--</span>°/s</div>
+        <div class="pill">u (PWM): <span id="uNow">--</span></div>
+        <div class="pill">Ts: <span id="tsNow">--</span> ms</div>
+      </div>
+
+      <div style="margin-top:12px">
+        <canvas id="chartAngle" height="180"></canvas>
+      </div>
+      <div style="margin-top:16px">
+        <canvas id="chartU" height="120"></canvas>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    Hospeda este archivo como <b>index.html</b> en GitHub Pages.
+  </footer>
+
+<script>
+  const $ = (id)=>document.getElementById(id);
+  const connDot = $("conn-dot"), connText = $("conn-text");
+  function setConnState(ok){
+    connDot.style.background = ok? 'var(--ok)' : 'var(--bad)';
+    connText.textContent = ok? 'Conectado' : 'Desconectado';
+  }
+  $("clientId").value = `webui-${Math.random().toString(16).slice(2,8)}`;
+  const cmdTopicEchoEl = $("cmdTopicEcho");
+
+  const angleCtx = document.getElementById('chartAngle');
+  const uCtx = document.getElementById('chartU');
+  const angleChart = new Chart(angleCtx, {
+    type: 'line',
+    data: {labels: [], datasets: [
+      {label:'Ángulo (°)', data: [], borderWidth:1, tension:0.15},
+      {label:'Referencia (°)', data: [], borderWidth:1, borderDash:[6,6], tension:0,}
+    ]},
+    options: {animation:false, responsive:true, scales:{x:{display:false}, y:{title:{display:true,text:'°'}}}}
+  });
+  const uChart = new Chart(uCtx, {
+    type: 'line',
+    data: {labels: [], datasets: [
+      {label:'u (PWM firmado)', data: [], borderWidth:1, tension:0.1},
+      {label:'|error| (°)', data: [], borderWidth:1, borderDash:[6,6], tension:0.1}
+    ]},
+    options: {animation:false, responsive:true, scales:{x:{display:false}, y:{title:{display:true,text:'u / °'}}}}
+  });
+  function pushPoint(chart, x, arr){
+    chart.data.labels.push(x);
+    chart.data.datasets.forEach((ds,i)=>{ ds.data.push(arr[i]); });
+    const maxPoints = 500;
+    if(chart.data.labels.length>maxPoints){
+      chart.data.labels.shift();
+      chart.data.datasets.forEach(ds=>ds.data.shift());
+    }
+    chart.update();
+  }
+
+  let client = null;
+  let topicAngle = '', topicTele = '', topicCmd = '';
+  function connect(){
+    const url = $("brokerUrl").value.trim();
+    const cid = $("clientId").value.trim();
+    topicAngle = $("topicAngle").value.trim();
+    topicTele  = $("topicTele").value.trim();
+    topicCmd   = $("topicCmd").value.trim();
+    cmdTopicEchoEl.textContent = topicCmd;
+
+    client = mqtt.connect(url, {clientId: cid, clean:true, reconnectPeriod: 2000});
+
+    client.on('connect', ()=>{
+      setConnState(true);
+      client.subscribe([topicAngle, topicTele], (err)=>{
+        if(err) console.error('Sub err', err);
+      });
+    });
+    client.on('reconnect', ()=> setConnState(false));
+    client.on('close', ()=> setConnState(false));
+    client.on('error', (e)=> console.error(e));
+
+    client.on('message', (topic, payload)=>{
+      try{
+        if(topic === topicAngle){
+          const ang = parseFloat(new TextDecoder().decode(payload));
+          $("angleNow").textContent = isFinite(ang)? ang.toFixed(2):'--';
+          pushPoint(angleChart, '', [ang, lastRefDeg]);
+        } else if(topic === topicTele){
+          const t = JSON.parse(new TextDecoder().decode(payload));
+          if(typeof t.ref === 'number') { $("refNow").textContent = t.ref.toFixed(2); lastRefDeg=t.ref; }
+          if(typeof t.vel === 'number') { $("velNow").textContent = t.vel.toFixed(1); }
+          if(typeof t.u === 'number')   { $("uNow").textContent = t.u.toFixed(0); }
+          if(typeof t.ts_ms === 'number'){ $("tsNow").textContent = t.ts_ms.toFixed(1); }
+          const absErr = (typeof t.err==='number')? Math.abs(t.err): NaN;
+          pushPoint(uChart, '', [t.u??NaN, absErr]);
+        }
+      }catch(e){ console.warn('Parse msg error', e); }
+    });
+  }
+  function disconnect(){ if(client){ try{client.end(true);}catch{} setConnState(false);} }
+
+  let lastRefDeg = 0;
+  function publishCmd(str){ if(client && client.connected){ client.publish(topicCmd, str); } }
+  $("btnConnect").onclick = connect;
+  $("btnDisconnect").onclick = disconnect;
+  $("btnSendRef").onclick = ()=>{ const v = parseFloat($("refDeg").value); if(isFinite(v)){ lastRefDeg=v; publishCmd(`SETPOINT:${v}`);} };
+  $("btnZeroNow").onclick = ()=> publishCmd('ZERO_NOW');
+  $("btnZeroValue").onclick = ()=>{ const v=parseFloat($("refDeg").value); if(isFinite(v)) publishCmd(`ZERO:${v}`); };
+</script>
+</body>
+</html>
